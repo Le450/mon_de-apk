@@ -1,0 +1,215 @@
+name: Construire l'APK MON D.E
+
+# Bouton « Run workflow » dans l'onglet Actions du dépôt.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v4
+
+      - name: Installer Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Installer Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Vérifier les secrets
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+        run: |
+          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ]; then
+            echo "::error::Ajoute les secrets ANDROID_KEYSTORE_B64 et ANDROID_KEYSTORE_PASS (Settings > Secrets and variables > Actions)."
+            exit 1
+          fi
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/monde.jks"
+
+      - name: Créer le projet Android
+        run: |
+          mkdir -p apk/app/src/main/java/ci/monde/app
+          mkdir -p apk/app/src/main/res/mipmap-xhdpi apk/app/src/main/res/mipmap-xxxhdpi apk/app/src/main/res/values
+          # Les icônes viennent du site en ligne : ce dépôt n'a besoin que de ce fichier.
+          curl -fsSL --retry 3 https://le450.github.io/quiz-de-26/icon-192.png -o apk/app/src/main/res/mipmap-xhdpi/ic_launcher.png
+          curl -fsSL --retry 3 https://le450.github.io/quiz-de-26/icon-512.png -o apk/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+
+          cat > apk/settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "MonDE"
+          include ':app'
+          EOF
+
+          cat > apk/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+          cat > apk/gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=false
+          EOF
+
+          cat > apk/app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+          def vcode = Integer.parseInt(System.getenv("VCODE") ?: "1")
+          android {
+              namespace 'ci.monde.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'ci.monde.app'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode vcode
+                  versionName "1." + vcode
+              }
+              signingConfigs {
+                  release {
+                      storeFile file(System.getenv("KS_PATH"))
+                      storePassword System.getenv("KS_PASS")
+                      keyAlias 'monde'
+                      keyPassword System.getenv("KS_PASS")
+                  }
+              }
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                      signingConfig signingConfigs.release
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+          cat > apk/app/src/main/res/values/styles.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="MonDE" parent="@android:style/Theme.Material.Light.NoActionBar">
+                  <item name="android:statusBarColor">#0b9a8f</item>
+                  <item name="android:navigationBarColor">#0b9a8f</item>
+                  <item name="android:windowBackground">@android:color/white</item>
+              </style>
+          </resources>
+          EOF
+
+          cat > apk/app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="MON D.E"
+                  android:icon="@mipmap/ic_launcher"
+                  android:theme="@style/MonDE"
+                  android:allowBackup="true">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > apk/app/src/main/java/ci/monde/app/MainActivity.java <<'EOF'
+          package ci.monde.app;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.webkit.WebChromeClient;
+
+          public class MainActivity extends Activity {
+              static final String HOME = "https://le450.github.io/quiz-de-26/";
+              WebView web;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  web = new WebView(this);
+                  setContentView(web);
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setDatabaseEnabled(true);
+                  s.setSupportMultipleWindows(false);
+                  s.setJavaScriptCanOpenWindowsAutomatically(true);
+                  s.setUserAgentString(s.getUserAgentString() + " MONDE-APK");
+                  web.setWebChromeClient(new WebChromeClient());
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
+                          Uri u = req.getUrl();
+                          String path = u.getPath() == null ? "" : u.getPath();
+                          if ("le450.github.io".equals(u.getHost()) && path.startsWith("/quiz-de-26")) return false;
+                          try {
+                              startActivity(new Intent(Intent.ACTION_VIEW, u));
+                          } catch (Exception e) {
+                              // aucune appli pour ouvrir ce lien
+                          }
+                          return true;
+                      }
+                  });
+                  if (state != null) web.restoreState(state);
+                  else web.loadUrl(HOME);
+              }
+
+              @Override
+              protected void onSaveInstanceState(Bundle out) {
+                  super.onSaveInstanceState(out);
+                  web.saveState(out);
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (web.canGoBack()) web.goBack();
+                  else super.onBackPressed();
+              }
+          }
+          EOF
+
+      - name: Construire l'APK
+        working-directory: apk
+        env:
+          KS_PATH: ${{ runner.temp }}/monde.jks
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          VCODE: ${{ github.run_number }}
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Publier l'APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp apk/app/build/outputs/apk/release/app-release.apk MON-DE.apk
+          gh release create "apk-${{ github.run_number }}" MON-DE.apk \
+            --title "MON D.E – APK n°${{ github.run_number }}" \
+            --notes "Ouvre cette page sur ton téléphone Android et touche MON-DE.apk pour l'installer."
