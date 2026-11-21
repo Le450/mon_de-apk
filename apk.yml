@@ -147,10 +147,48 @@ jobs:
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
           import android.webkit.WebChromeClient;
+          import android.webkit.JavascriptInterface;
+          import android.content.ContentValues;
+          import android.os.Build;
+          import android.os.Environment;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.widget.Toast;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.OutputStream;
 
           public class MainActivity extends Activity {
               static final String HOME = "https://le450.github.io/quiz-de-26/";
               WebView web;
+
+              // Pont JS : le site appelle MondeAndroid.savePdf(nom, base64) pour enregistrer un PDF dans Téléchargements.
+              class Bridge {
+                  @JavascriptInterface
+                  public void savePdf(String name, String b64) {
+                      try {
+                          byte[] data = Base64.decode(b64, Base64.DEFAULT);
+                          String safe = name.replaceAll("[^A-Za-z0-9._()-]", "_");
+                          if (Build.VERSION.SDK_INT >= 29) {
+                              ContentValues v = new ContentValues();
+                              v.put(MediaStore.Downloads.DISPLAY_NAME, safe);
+                              v.put(MediaStore.Downloads.MIME_TYPE, "application/pdf");
+                              v.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                              Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                              OutputStream o = getContentResolver().openOutputStream(uri);
+                              o.write(data); o.close();
+                          } else {
+                              File d = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                              FileOutputStream o = new FileOutputStream(new File(d, safe));
+                              o.write(data); o.close();
+                          }
+                          final String m = "PDF enregistré dans Téléchargements";
+                          runOnUiThread(() -> Toast.makeText(MainActivity.this, m, Toast.LENGTH_LONG).show());
+                      } catch (Exception e) {
+                          runOnUiThread(() -> Toast.makeText(MainActivity.this, "Échec de l'enregistrement du PDF", Toast.LENGTH_LONG).show());
+                      }
+                  }
+              }
 
               @Override
               protected void onCreate(Bundle state) {
@@ -164,6 +202,7 @@ jobs:
                   s.setSupportMultipleWindows(false);
                   s.setJavaScriptCanOpenWindowsAutomatically(true);
                   s.setUserAgentString(s.getUserAgentString() + " MONDE-APK");
+                  web.addJavascriptInterface(new Bridge(), "MondeAndroid");
                   web.setWebChromeClient(new WebChromeClient());
                   web.setWebViewClient(new WebViewClient() {
                       @Override
