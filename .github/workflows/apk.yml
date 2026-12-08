@@ -118,6 +118,7 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
+              <uses-permission android:name="android.permission.DETECT_SCREEN_CAPTURE" />
               <application
                   android:label="MON D.E"
                   android:icon="@mipmap/ic_launcher"
@@ -169,6 +170,7 @@ jobs:
               WebView web;
               String pendingName, pendingMime;
               byte[] pendingData;
+          Object shotCb;
 
               // Script injecté dans la page : partage natif et téléchargement des fichiers blob.
               static final String INIT_JS = """
@@ -365,6 +367,35 @@ jobs:
                   });
                   if (state != null) web.restoreState(state);
                   else web.loadUrl(HOME);
+              }
+
+              // Détection de capture d'écran (Android 14 et plus) : prévient le site, qui propose de partager la question.
+              @Override
+              protected void onStart() {
+                  super.onStart();
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      try {
+                          if (shotCb == null) {
+                              shotCb = (Activity.ScreenCaptureCallback) () -> web.evaluateJavascript(
+                                      "window.onMondeScreenshot && window.onMondeScreenshot()", null);
+                          }
+                          registerScreenCaptureCallback(getMainExecutor(), (Activity.ScreenCaptureCallback) shotCb);
+                      } catch (Exception e) {
+                          // détection indisponible sur cet appareil
+                      }
+                  }
+              }
+
+              @Override
+              protected void onStop() {
+                  super.onStop();
+                  if (Build.VERSION.SDK_INT >= 34 && shotCb != null) {
+                      try {
+                          unregisterScreenCaptureCallback((Activity.ScreenCaptureCallback) shotCb);
+                      } catch (Exception e) {
+                          // rien à désinscrire
+                      }
+                  }
               }
 
               @Override
