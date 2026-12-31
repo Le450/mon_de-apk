@@ -3,6 +3,11 @@ name: Construire l'APK MON D.E
 # Bouton « Run workflow » dans l'onglet Actions du dépôt.
 on:
   workflow_dispatch:
+    inputs:
+      nouveautes:
+        description: "Nouveautés de cette version (affichées aux étudiants)"
+        required: false
+        default: "Rappels de révision et mises à jour dans l'application."
 
 permissions:
   contents: write
@@ -39,7 +44,7 @@ jobs:
       - name: Créer le projet Android
         run: |
           mkdir -p apk/app/src/main/java/ci/monde/app
-          mkdir -p apk/app/src/main/res/mipmap-xhdpi apk/app/src/main/res/mipmap-xxxhdpi apk/app/src/main/res/values
+          mkdir -p apk/app/src/main/res/mipmap-xhdpi apk/app/src/main/res/mipmap-xxxhdpi apk/app/src/main/res/values apk/app/src/main/res/drawable
           # Les icônes viennent du site en ligne : ce dépôt n'a besoin que de ce fichier.
           curl -fsSL --retry 3 https://le450.github.io/quiz-de-26/icon-192.png -o apk/app/src/main/res/mipmap-xhdpi/ic_launcher.png
           curl -fsSL --retry 3 https://le450.github.io/quiz-de-26/icon-512.png -o apk/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
@@ -98,7 +103,12 @@ jobs:
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
                   targetCompatibility JavaVersion.VERSION_17
+                  // Dates modernes sur Android 7 et 7.1
+                  coreLibraryDesugaringEnabled true
               }
+          }
+          dependencies {
+              coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.0.4'
           }
           EOF
 
@@ -119,6 +129,9 @@ jobs:
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
               <uses-permission android:name="android.permission.DETECT_SCREEN_CAPTURE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+              <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
               <application
                   android:label="MON D.E"
                   android:icon="@mipmap/ic_launcher"
@@ -133,6 +146,15 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
+                  <receiver android:name=".Rappels" android:exported="false">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                          <action android:name="android.intent.action.TIME_SET" />
+                          <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                      </intent-filter>
+                  </receiver>
+                  <receiver android:name=".Maj" android:exported="false" />
               </application>
           </manifest>
           EOF
@@ -143,8 +165,11 @@ jobs:
           import android.Manifest;
           import android.app.Activity;
           import android.app.AlertDialog;
+          import android.app.NotificationManager;
+          import android.app.ProgressDialog;
           import android.content.ContentValues;
           import android.content.Intent;
+          import android.content.SharedPreferences;
           import android.content.pm.PackageManager;
           import android.media.MediaScannerConnection;
           import android.net.Uri;
@@ -152,6 +177,8 @@ jobs:
           import android.os.Bundle;
           import android.os.Environment;
           import android.provider.MediaStore;
+          import android.provider.Settings;
+          import android.text.InputType;
           import android.util.Base64;
           import android.webkit.JavascriptInterface;
           import android.webkit.ValueCallback;
@@ -160,20 +187,28 @@ jobs:
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
+          import android.widget.EditText;
+          import android.widget.FrameLayout;
           import android.widget.Toast;
           import java.io.File;
           import java.io.FileOutputStream;
           import java.io.OutputStream;
+          import java.time.LocalDate;
+          import org.json.JSONObject;
 
           public class MainActivity extends Activity {
               static final String HOME = "https://le450.github.io/quiz-de-26/";
               static final int REQ_STORAGE = 7;
               static final int REQ_FILE = 9;
+              static final int REQ_NOTIF = 11;
+              static final int REQ_INSTALL = 13;
+              static volatile boolean visible;
+              boolean demande, installerAuRetour;
               ValueCallback<Uri[]> fileCb;
               WebView web;
               String pendingName, pendingMime;
               byte[] pendingData;
-          Object shotCb;
+              Object shotCb;
 
               // Script injecté dans la page : partage natif et téléchargement des fichiers blob.
               static final String INIT_JS = """
@@ -200,6 +235,55 @@ jobs:
                         f.readAsDataURL(b);
                       });
                     },true);
+                    var lire=function(k,d){try{return JSON.parse(localStorage.getItem(k))||d;}catch(e){return d;}};
+                    // Ce que l'appli doit savoir pour choisir un rappel utile. Reste sur le téléphone.
+                    var dernier='';
+                    var etat=function(){
+                      try{
+                        var P=lire('quiz_profile_v1',null); if(!P||!P.name)return;
+                        var n=new Date(),z=function(x){return (x<10?'0':'')+x;},j=n.getFullYear()+'-'+z(n.getMonth()+1)+'-'+z(n.getDate());
+                        var S=lire('quiz_streak_v1',{}),R=lire('quiz_sr_v1',{}),q=R.q||{},v={},but=50;
+                        for(var k in q){var d=q[k]&&q[k][1]; if(d)v[d]=(v[d]||0)+1;}
+                        try{but=fxQuota().q;}catch(e){}
+                        var occupe=!!document.getElementById('v')||[].some.call(document.querySelectorAll('[role=dialog]'),function(d){return d.getClientRects().length;});
+                        var N=lire('monde_appel_v1',{});
+                        var t=JSON.stringify({libre:!occupe,appel:N.p===P.name&&N.n?N.n:'',jour:j,nom:P.name,niveau:P.niv||'',fait:lire('quiz_daily_v1',{})[j]||0,but:but,
+                          defi:!!lire('quiz_defi_v1',{})[j],serie:S.count||0,dernier:S.lastDate||'',revoir:v,revues:R.d&&R.d[0]===j?R.d[1]:0});
+                        if(t!==dernier){dernier=t;MondeAndroid.etat(t);}
+                      }catch(e){}
+                    };
+                    setTimeout(etat,3000); setInterval(etat,15000);
+                    document.addEventListener('visibilitychange',function(){if(document.hidden)etat();});
+                    // Paramètres : deux lignes de plus, « Rappels » et « Mise à jour ».
+                    var ligne=function(t,d,ic,f){
+                      var b=document.createElement('button'); b.type='button'; b.className='tile row'; b.style.cssText='width:100%;margin-top:10px';
+                      var e=document.createElement('span'),g=document.createElement('b'),p=document.createElement('small');
+                      g.textContent=t; p.textContent=d; e.appendChild(g); e.appendChild(p); var i=document.createElement('span'); i.className='e';
+                      i.innerHTML='<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="'+ic+'"/></svg>';
+                      b.appendChild(i); b.appendChild(e); b.onclick=f; return b;
+                    };
+                    var regl=function(){
+                      var A=document.getElementById('a'); if(!A||document.getElementById('mnd-app'))return;
+                      var s=[].slice.call(A.querySelectorAll('.sec')).filter(function(x){return x.textContent.trim()==='Mes données';})[0]; if(!s)return;
+                      var w=document.createElement('div'); w.id='mnd-app';
+                      var h=document.createElement('div'); h.className='sec'; h.textContent='Application Android'; w.appendChild(h);
+                      w.appendChild(ligne('Ton nom dans les rappels',MondeAndroid.nomTexte(),'M20 21a8 8 0 0 0-16 0M12 13a5 5 0 1 0 0-10 5 5 0 0 0 0 10',function(){MondeAndroid.changerNom();}));
+                      w.appendChild(ligne('Rappels',MondeAndroid.rappelsTexte(),'M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M10.3 21a2 2 0 0 0 3.4 0',function(){MondeAndroid.reglerRappels();}));
+                      w.appendChild(ligne('Mise à jour',MondeAndroid.versionTexte(),'M21 12a9 9 0 1 1-3-6.700M21 3v6h-6',function(){MondeAndroid.chercherMaj();}));
+                      s.parentNode.insertBefore(w,s);
+                    };
+                    window.__mondeRegl=function(){var w=document.getElementById('mnd-app'); if(w)w.remove(); regl();};
+                    new MutationObserver(regl).observe(document.body,{childList:true,subtree:true}); regl();
+                    // Ouvre la bonne page quand on touche un rappel, sans couper un quiz en cours.
+                    window.__mondeAller=function(x){
+                      var n=0,f=function(){
+                        var g={seance:window.fxSession,defi:window.fxDefi,revoir:window.fxSR,sujet:window.ent,inviter:window.fxShareApp}[x];
+                        if(!g)return;
+                        var pret=false; try{pret=!!lire('quiz_profile_v1',null)&&fxIdx().all.length>0&&![].some.call(document.querySelectorAll('[role=dialog]'),function(d){return d.getClientRects().length;});}catch(e){}
+                        if(document.getElementById('v'))return;
+                        if(pret)g(x==='inviter'?'rappel':undefined); else if(n++<40)setTimeout(f,500);
+                      }; f();
+                    };
                   })();
                   """;
 
@@ -236,6 +320,344 @@ jobs:
                           }
                       });
                   }
+
+                  @JavascriptInterface
+                  public void etat(String json) {
+                      SharedPreferences.Editor ed = Rappels.prefs(MainActivity.this).edit().putString("etat", json);
+                      try {
+                          JSONObject j = new JSONObject(json);
+                          String n = Regles.unSeulNom(j.optString("appel"));
+                          if (!n.isEmpty()) ed.putString("appel:" + j.optString("nom"), n);
+                      } catch (Exception e) {
+                          // nom court illisible : on garde l'ancien
+                      }
+                      ed.apply();
+                      runOnUiThread(() -> {
+                          if (!proposerNom(json)) proposerRappels(json);
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public String nomTexte() {
+                      String n = Rappels.appel(MainActivity.this, profil());
+                      return n.isEmpty() ? "Pas encore choisi" : n;
+                  }
+
+                  @JavascriptInterface
+                  public void changerNom() {
+                      runOnUiThread(() -> demanderNom(profil()));
+                  }
+
+                  @JavascriptInterface
+                  public String rappelsTexte() {
+                      return Rappels.actifs(MainActivity.this) ? "Activés, au plus deux par jour" : "Désactivés";
+                  }
+
+                  @JavascriptInterface
+                  public String versionTexte() {
+                      return Maj.disponible(MainActivity.this)
+                              ? "La version " + Maj.connue(MainActivity.this).optString("nom") + " est disponible"
+                              : "Tu as la version " + Maj.nomInstalle(MainActivity.this);
+                  }
+
+                  @JavascriptInterface
+                  public void reglerRappels() {
+                      runOnUiThread(MainActivity.this::reglages);
+                  }
+
+                  @JavascriptInterface
+                  public void chercherMaj() {
+                      verifierMaj(true);
+                  }
+              }
+
+              // ---------- Rappels ----------
+
+              boolean nomOuvert;
+
+              String profil() {
+                  try {
+                      return new JSONObject(Rappels.prefs(this).getString("etat", "{}")).optString("nom");
+                  } catch (Exception e) {
+                      return "";
+                  }
+              }
+
+              /** Une seule fois par profil, si le nom d'inscription en contient plusieurs. Jamais pendant un quiz. */
+              boolean proposerNom(String json) {
+                  if (nomOuvert) return true;
+                  try {
+                      JSONObject j = new JSONObject(json);
+                      String profil = j.optString("nom");
+                      if (!visible || demande || !j.optBoolean("libre") || profil.isEmpty() || !Regles.unSeulNom(profil).isEmpty()
+                              || Rappels.prefs(this).contains("appel:" + profil)) return false;
+                      // Vide = question déjà posée
+                      Rappels.prefs(this).edit().putString("appel:" + profil, "").apply();
+                      demanderNom(profil);
+                      return true;
+                  } catch (Exception e) {
+                      return false;
+                  }
+              }
+
+              void demanderNom(final String profil) {
+                  if (nomOuvert) return;
+                  nomOuvert = true;
+                  final EditText champ = new EditText(this);
+                  champ.setSingleLine(true);
+                  champ.setHint("Un seul nom");
+                  champ.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PERSON_NAME | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
+                  champ.setText(Rappels.appel(this, profil));
+                  int m = (int) (24 * getResources().getDisplayMetrics().density);
+                  FrameLayout cadre = new FrameLayout(this);
+                  cadre.setPadding(m, m / 3, m, 0);
+                  cadre.addView(champ);
+                  final AlertDialog d = new AlertDialog.Builder(this)
+                          .setTitle("Comment veux-tu qu'on t'appelle ?")
+                          .setMessage("Écris un seul nom, pas ton nom complet. Exemple : Marc.\nOn l'utilise dans tes rappels.")
+                          .setView(cadre)
+                          .setPositiveButton("Enregistrer", null)
+                          .setNegativeButton("Plus tard", null)
+                          .create();
+                  d.setOnDismissListener(x -> nomOuvert = false);
+                  d.show();
+                  // La fenêtre reste ouverte tant qu'il n'y a pas un seul nom.
+                  d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(x -> {
+                      String saisi = champ.getText().toString().trim(), n = Regles.unSeulNom(saisi);
+                      if (n.isEmpty()) {
+                          champ.setError(saisi.isEmpty() ? "Écris ton nom" : saisi.matches(".*\\s.*") ? "Un seul nom, sans espace" : "2 à 18 lettres, sans chiffre");
+                          return;
+                      }
+                      Rappels.prefs(this).edit().putString("appel:" + profil, n).apply();
+                      // Le site utilise le même nom à l'accueil.
+                      web.evaluateJavascript("try{localStorage.setItem('monde_appel_v1',JSON.stringify({p:" + JSONObject.quote(profil)
+                              + ",n:" + JSONObject.quote(n) + "}));ncMaj()}catch(e){}", null);
+                      d.dismiss();
+                      toast("C'est noté, " + n);
+                      web.evaluateJavascript("window.__mondeRegl&&window.__mondeRegl()", null);
+                  });
+              }
+
+              /** Demandé une seule fois, après les premières réponses du jour : la personne sait déjà à quoi sert l'appli. */
+              void proposerRappels(String json) {
+                  SharedPreferences p = Rappels.prefs(this);
+                  if (demande || !visible || p.contains("actifs")) return;
+                  try {
+                      if (new JSONObject(json).optInt("fait") < 5) return;
+                  } catch (Exception e) {
+                      return;
+                  }
+                  demande = true;
+                  new AlertDialog.Builder(this)
+                          .setTitle("Un petit rappel pour réviser ?")
+                          .setMessage("MON D.E peut te rappeler ta séance ou ton défi du jour, à des heures différentes. Deux messages par jour au plus, jamais la nuit.")
+                          .setPositiveButton("Oui", (d, w) -> activer())
+                          .setNegativeButton("Non merci", (d, w) -> {
+                              p.edit().putBoolean("actifs", false).apply();
+                              toast("Tu peux les activer plus tard dans Paramètres");
+                          })
+                          .show();
+              }
+
+              void activer() {
+                  Rappels.prefs(this).edit().putBoolean("actifs", true).apply();
+                  if (Build.VERSION.SDK_INT >= 33
+                          && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                      if (Rappels.prefs(this).getBoolean("dejaDemande", false)
+                              && !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)) {
+                          ouvrirReglagesAndroid();
+                      } else {
+                          Rappels.prefs(this).edit().putBoolean("dejaDemande", true).apply();
+                          requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
+                      }
+                      return;
+                  }
+                  if (!Rappels.autorises(this)) {
+                      ouvrirReglagesAndroid();
+                      return;
+                  }
+                  confirmer();
+              }
+
+              void confirmer() {
+                  Rappels.planifier(this, true);
+                  toast("Rappels activés");
+                  web.evaluateJavascript("window.__mondeRegl&&window.__mondeRegl()", null);
+              }
+
+              void ouvrirReglagesAndroid() {
+                  toast("Autorise les notifications de MON D.E ici");
+                  Intent i = Build.VERSION.SDK_INT >= 26
+                          ? new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName())
+                          : new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()));
+                  startActivity(i);
+              }
+
+              void reglages() {
+                  if (!Rappels.actifs(this)) {
+                      activer();
+                      return;
+                  }
+                  new AlertDialog.Builder(this)
+                          .setTitle("Rappels activés")
+                          .setItems(new String[]{"Recevoir un exemple maintenant", "Désactiver les rappels"}, (d, k) -> {
+                              if (k == 0) {
+                                  exemple();
+                                  return;
+                              }
+                              Rappels.prefs(this).edit().putBoolean("actifs", false).apply();
+                              Rappels.planifier(this, true);
+                              toast("Rappels désactivés");
+                              web.evaluateJavascript("window.__mondeRegl&&window.__mondeRegl()", null);
+                          })
+                          .setNegativeButton("Fermer", null)
+                          .show();
+              }
+
+              void exemple() {
+                  Regles.Etat e = new Regles.Etat();
+                  try {
+                      e = Rappels.etat(this, LocalDate.now());
+                  } catch (Exception x) {
+                      // exemple sans prénom
+                  }
+                  Rappels.notifier(this, Rappels.ID_RAPPEL, Rappels.CANAL, Regles.coucou(e), "Tu n'as pas encore fait ta séance du jour. On s'y met ?", "seance");
+              }
+
+              /** Page demandée par le rappel que la personne vient de toucher. */
+              String aller;
+
+              void suivre(Intent i) {
+                  String x = i == null ? null : i.getStringExtra("aller");
+                  if (x == null) return;
+                  i.removeExtra("aller");
+                  if ("maj".equals(x)) proposerMaj();
+                  else if (x.matches("[a-z]+")) aller = x;
+              }
+
+              void allerMaintenant() {
+                  if (aller == null) return;
+                  web.evaluateJavascript("window.__mondeAller&&window.__mondeAller('" + aller + "')", null);
+                  aller = null;
+              }
+
+              @Override
+              protected void onNewIntent(Intent i) {
+                  super.onNewIntent(i);
+                  setIntent(i);
+                  suivre(i);
+                  allerMaintenant();
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  visible = true;
+                  Rappels.prefs(this).edit().putString("ouverture", LocalDate.now().toString()).apply();
+                  getSystemService(NotificationManager.class).cancel(Rappels.ID_RAPPEL);
+                  Rappels.planifier(this, false);
+                  web.evaluateJavascript("window.__mondeRegl&&window.__mondeRegl()", null);
+                  if (installerAuRetour) {
+                      installerAuRetour = false;
+                      if (peutInstaller()) lancerInstallation();
+                  }
+              }
+
+              @Override
+              protected void onPause() {
+                  visible = false;
+                  super.onPause();
+              }
+
+              // ---------- Nouvelle version ----------
+
+              void verifierMaj(final boolean demandee) {
+                  new Thread(() -> {
+                      final boolean lu = Maj.lire(this);
+                      runOnUiThread(() -> {
+                          if (isFinishing()) return;
+                          if (Maj.disponible(this)) {
+                              long tard = Maj.prefs(this).getLong("plusTard", 0);
+                              if (demandee || System.currentTimeMillis() - tard > 24 * 3600 * 1000L) proposerMaj();
+                          } else if (demandee) {
+                              toast(lu ? "Tu as déjà la dernière version" : "Vérification impossible. Regarde ta connexion.");
+                          }
+                      });
+                  }).start();
+              }
+
+              void proposerMaj() {
+                  if (!Maj.disponible(this)) return;
+                  JSONObject j = Maj.connue(this);
+                  String n = j.optString("nouveautes");
+                  new AlertDialog.Builder(this)
+                          .setTitle("Nouvelle version disponible")
+                          .setMessage("Version " + j.optString("nom") + (n.isEmpty() ? "" : "\n\n" + n) + "\n\nTa progression est conservée.")
+                          .setPositiveButton("Mettre à jour", (d, w) -> telechargerMaj())
+                          .setNegativeButton("Plus tard", (d, w) -> Maj.prefs(this).edit().putLong("plusTard", System.currentTimeMillis()).apply())
+                          .show();
+              }
+
+              @SuppressWarnings("deprecation")
+              void telechargerMaj() {
+                  final ProgressDialog p = new ProgressDialog(this);
+                  p.setTitle("Téléchargement");
+                  p.setMessage("Tu peux continuer à réviser pendant ce temps.");
+                  p.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
+                  p.setMax(100);
+                  p.setButton(ProgressDialog.BUTTON_NEGATIVE, "Continuer à réviser", (d, w) -> d.dismiss());
+                  p.show();
+                  new Thread(() -> {
+                      try {
+                          Maj.telecharger(this, k -> runOnUiThread(() -> p.setProgress(k)));
+                          runOnUiThread(() -> {
+                              if (isFinishing() || isDestroyed()) return;
+                              boolean attend = p.isShowing();
+                              if (attend) p.dismiss();
+                              if (!visible) {
+                                  Rappels.notifier(this, Rappels.ID_MAJ, Rappels.CANAL_MAJ, "Mise à jour prête", "Touche pour installer la nouvelle version de MON D.E.", "maj");
+                              } else if (attend) {
+                                  lancerInstallation();
+                              } else {
+                                  new AlertDialog.Builder(this).setTitle("Mise à jour prête").setMessage("On l'installe maintenant ? L'application va se fermer un instant.")
+                                          .setPositiveButton("Installer", (d, w) -> lancerInstallation())
+                                          .setNegativeButton("Plus tard", null).show();
+                              }
+                          });
+                      } catch (Exception e) {
+                          runOnUiThread(() -> {
+                              if (isFinishing() || isDestroyed()) return;
+                              if (p.isShowing()) p.dismiss();
+                              toast("Téléchargement interrompu. Réessaie dans un moment.");
+                          });
+                      }
+                  }).start();
+              }
+
+              boolean peutInstaller() {
+                  return Build.VERSION.SDK_INT < 26 || getPackageManager().canRequestPackageInstalls();
+              }
+
+              void lancerInstallation() {
+                  if (!peutInstaller()) {
+                      new AlertDialog.Builder(this)
+                              .setTitle("Une autorisation à donner")
+                              .setMessage("Autorise MON D.E à installer sa mise à jour puis reviens ici. C'est à faire une seule fois.")
+                              .setPositiveButton("Ouvrir les réglages", (d, w) -> {
+                                  installerAuRetour = true;
+                                  startActivityForResult(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())), REQ_INSTALL);
+                              })
+                              .setNegativeButton("Annuler", null)
+                              .show();
+                      return;
+                  }
+                  new Thread(() -> {
+                      try {
+                          Maj.installer(this);
+                      } catch (Exception e) {
+                          toast("Installation impossible. Télécharge la nouvelle version sur le site.");
+                      }
+                  }).start();
               }
 
               void toast(final String m) {
@@ -264,6 +686,14 @@ jobs:
                       pendingData = null;
                       if (res.length > 0 && res[0] == PackageManager.PERMISSION_GRANTED) doSave(n, m, d);
                       else toast("Autorisation refusée : fichier non enregistré");
+                  }
+                  if (code == REQ_NOTIF) {
+                      if (Rappels.autorises(this)) {
+                          confirmer();
+                      } else {
+                          Rappels.prefs(this).edit().putBoolean("actifs", false).apply();
+                          toast("Rappels non activés");
+                      }
                   }
               }
 
@@ -368,6 +798,7 @@ jobs:
                       @Override
                       public void onPageFinished(WebView view, String url) {
                           view.evaluateJavascript(INIT_JS, null);
+                          allerMaintenant();
                       }
 
                       @Override
@@ -385,6 +816,8 @@ jobs:
                   });
                   if (state != null) web.restoreState(state);
                   else web.loadUrl(HOME);
+                  suivre(getIntent());
+                  verifierMaj(false);
               }
 
               // Détection de capture d'écran (Android 14 et plus) : prévient le site, qui propose de partager la question.
@@ -439,6 +872,494 @@ jobs:
           }
           EOF
 
+          cat > apk/app/src/main/java/ci/monde/app/Regles.java <<'EOF'
+          package ci.monde.app;
+
+          import java.time.LocalDate;
+          import java.time.LocalDateTime;
+          import java.time.LocalTime;
+          import java.time.temporal.ChronoUnit;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Random;
+
+          /** Quand envoyer un rappel et quoi dire. Aucun appel Android ici : facile à relire et à tester. */
+          final class Regles {
+              // Un rappel dans la journée, à une heure différente chaque jour. Un second le soir, seulement pour sauver la série.
+              static final LocalTime JOUR_DE = LocalTime.of(12, 15), JOUR_A = LocalTime.of(18, 30);
+              static final LocalTime SOIR_DE = LocalTime.of(19, 30), SOIR_A = LocalTime.of(20, 45);
+              static final LocalTime TROP_TARD = LocalTime.of(21, 30);
+              static final int JOURS_ENTRE_INVITATIONS = 7;
+
+              /** Ce que l'appli sait de l'étudiant. */
+              static final class Etat {
+                  String nom = "", niveau = "";
+                  int fait, but = 50, aRevoir, serie;
+                  boolean defi;
+                  LocalDate dernierJourRevise, derniereOuverture, derniereInvitation;
+                  String dernierTexte = "";
+              }
+
+              static final class Message {
+                  final String action, titre, texte;
+                  Message(String action, String titre, String texte) {
+                      this.action = action;
+                      this.titre = titre;
+                      this.texte = texte;
+                  }
+              }
+
+              private Regles() {}
+
+              static boolean soir(LocalTime t) {
+                  return !t.isBefore(LocalTime.of(19, 0));
+              }
+
+              /** Prochain créneau. jourFait et soirFait : dernier jour où chaque créneau a été traité. */
+              static LocalDateTime prochain(LocalDateTime m, LocalDate jourFait, LocalDate soirFait, Random r) {
+                  LocalDate d = m.toLocalDate();
+                  if (!d.equals(jourFait) && m.toLocalTime().isBefore(JOUR_A.minusMinutes(30)))
+                      return d.atTime(hasard(max(JOUR_DE, m.toLocalTime().plusMinutes(20)), JOUR_A, r));
+                  if (!d.equals(soirFait) && m.toLocalTime().isBefore(SOIR_A.minusMinutes(15)))
+                      return d.atTime(hasard(max(SOIR_DE, m.toLocalTime().plusMinutes(10)), SOIR_A, r));
+                  return d.plusDays(1).atTime(hasard(JOUR_DE, JOUR_A, r));
+              }
+
+              static LocalTime max(LocalTime a, LocalTime b) {
+                  return a.isAfter(b) ? a : b;
+              }
+
+              static LocalTime hasard(LocalTime de, LocalTime a, Random r) {
+                  int n = (int) ChronoUnit.MINUTES.between(de, a);
+                  return n <= 0 ? de : de.plusMinutes(r.nextInt(n + 1));
+              }
+
+              /** Message à envoyer maintenant, ou null s'il n'y a rien d'utile à dire. */
+              static Message choisir(Etat e, LocalDateTime m, Random r) {
+                  LocalDate d = m.toLocalDate();
+                  if (m.toLocalTime().isAfter(TROP_TARD) || m.toLocalTime().isBefore(LocalTime.of(9, 0))) return null;
+                  long absent = e.derniereOuverture == null ? 0 : ChronoUnit.DAYS.between(e.derniereOuverture, d);
+                  if (absent > 30) return null;
+                  if (soir(m.toLocalTime())) {
+                      boolean hier = d.minusDays(1).equals(e.dernierJourRevise);
+                      if (e.serie < 2 || e.fait > 0 || !hier) return null;
+                      return un(e, r, "seance", new String[][]{
+                              {v(e, "ta série de " + e.serie + " jours"), "Une petite séance ce soir et elle continue."},
+                              {e.serie + " jours d'affilée", "Tu n'as pas encore révisé aujourd'hui. Quelques questions avant de dormir ?"},
+                              {v(e, "il est encore temps"), "Fais quelques questions pour garder ta série de " + e.serie + " jours."}});
+                  }
+                  if (absent > 7 && absent % 3 != 0) return null;
+
+                  boolean seance = e.fait < e.but, l3 = "L3".equals(e.niveau);
+                  List<Message> c = new ArrayList<>();
+                  if (seance) {
+                      int reste = e.but - e.fait;
+                      Message s = e.fait > 0
+                              ? un(e, r, "seance", new String[][]{
+                                  {v(e, "tu y es presque"), "Encore " + q(reste) + " pour finir ta séance du jour."},
+                                  {"On termine ?", "Tu as déjà fait " + q(e.fait) + " aujourd'hui. Il en reste " + reste + "."}})
+                              : un(e, r, "seance", new String[][]{
+                                  {coucou(e), "Tu n'as pas encore fait ta séance du jour. On s'y met ?"},
+                                  {v(e, "on révise ?"), "Ta séance du jour t'attend. Commence par quelques questions."},
+                                  {"Petite pause, petite séance", "Dans le gbaka ou à la maison, c'est le bon moment pour réviser."},
+                                  {coucou(e), "N'oublie pas ta séance. Même 10 questions, ça compte."}});
+                      for (int k = 0; k < 4; k++) c.add(s);
+                  }
+                  if (!e.defi) {
+                      Message s = un(e, r, "defi", new String[][]{
+                              {"Le défi du jour est disponible", "10 questions, les mêmes pour tout le monde. Tu les essaies ?"},
+                              {v(e, "ton défi t'attend"), "Fais les 10 questions du jour puis compare ton score avec tes amis."}});
+                      for (int k = 0; k < 3; k++) c.add(s);
+                  }
+                  if (e.aRevoir > 0) {
+                      Message s = un(e, r, "revoir", new String[][]{
+                              {q(e.aRevoir) + " à revoir", "Tu les avais ratées. Aujourd'hui, c'est le bon jour pour les reprendre."},
+                              {coucou(e), "Tes erreurs reviennent aujourd'hui. Tu les corriges ?"}});
+                      for (int k = 0; k < 3; k++) c.add(s);
+                  }
+                  if (seance) c.add(un(e, r, "sujet", new String[][]{
+                          {l3 ? "Et si on essayait un petit D.E blanc ?" : "Et si on essayait un petit sujet ?", "Choisis la matière et la durée pour te tester."},
+                          {v(e, "tu te testes ?"), "Compose ton sujet et regarde où tu en es."}}));
+                  boolean invite = e.derniereInvitation == null || ChronoUnit.DAYS.between(e.derniereInvitation, d) >= JOURS_ENTRE_INVITATIONS;
+                  if (!seance && invite) {
+                      Message s = un(e, r, "inviter", new String[][]{
+                              {v(e, "séance terminée, bravo"), "Envoie le lien à tes amis pour réviser ensemble."},
+                              {"On révise mieux à plusieurs", "N'oublie pas d'envoyer le lien de MON D.E à tes amis."}});
+                      for (int k = 0; k < 2; k++) c.add(s);
+                  }
+                  return c.isEmpty() ? null : c.get(r.nextInt(c.size()));
+              }
+
+              /** Un texte au hasard, différent du dernier envoyé. */
+              static Message un(Etat e, Random r, String action, String[][] t) {
+                  int i = r.nextInt(t.length);
+                  if (t.length > 1 && t[i][1].equals(e.dernierTexte)) i = (i + 1) % t.length;
+                  return new Message(action, t[i][0], t[i][1]);
+              }
+
+              static String q(int n) {
+                  return n + (n > 1 ? " questions" : " question");
+              }
+
+              /** Un seul nom, écrit proprement (« LÉA » devient « Léa »). Chaîne vide si ce n'est pas un seul nom. */
+              static String unSeulNom(String saisi) {
+                  String n = saisi == null ? "" : saisi.trim().replace('\u2019', '\'');
+                  if (!n.matches("\\p{L}[\\p{L}\\p{M}'-]{1,17}")) return "";
+                  if (n.equals(n.toUpperCase()) || n.equals(n.toLowerCase())) {
+                      StringBuilder b = new StringBuilder();
+                      boolean debut = true;
+                      for (char c : n.toLowerCase().toCharArray()) {
+                          b.append(debut ? Character.toUpperCase(c) : c);
+                          debut = c == '-' || c == '\'';
+                      }
+                      return b.toString();
+                  }
+                  return n;
+              }
+
+              static String coucou(Etat e) {
+                  return e.nom.isEmpty() ? "Coucou !" : "Coucou " + e.nom;
+              }
+
+              /** « Léa, on révise ? » ou « On révise ? » sans prénom. */
+              static String v(Etat e, String suite) {
+                  return e.nom.isEmpty() ? suite.substring(0, 1).toUpperCase() + suite.substring(1) : e.nom + ", " + suite;
+              }
+          }
+          EOF
+
+          cat > apk/app/src/main/java/ci/monde/app/Rappels.java <<'EOF'
+          package ci.monde.app;
+
+          import android.Manifest;
+          import android.app.AlarmManager;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.os.Build;
+          import java.time.Instant;
+          import java.time.LocalDate;
+          import java.time.LocalDateTime;
+          import java.time.ZoneId;
+          import java.util.Iterator;
+          import java.util.Random;
+          import org.json.JSONObject;
+
+          /** Rappels préparés sur le téléphone : rien n'est envoyé à un serveur et ils marchent sans Internet. */
+          public class Rappels extends BroadcastReceiver {
+              static final String ALARME = "ci.monde.app.RAPPEL", CANAL = "rappels", CANAL_MAJ = "maj";
+              static final int ID_RAPPEL = 1, ID_MAJ = 2;
+
+              static SharedPreferences prefs(Context c) {
+                  return c.getSharedPreferences("rappels", Context.MODE_PRIVATE);
+              }
+
+              static boolean actifs(Context c) {
+                  return prefs(c).getBoolean("actifs", false) && autorises(c);
+              }
+
+              static boolean autorises(Context c) {
+                  if (Build.VERSION.SDK_INT >= 33
+                          && c.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return false;
+                  return c.getSystemService(NotificationManager.class).areNotificationsEnabled();
+              }
+
+              @Override
+              public void onReceive(Context ctx, Intent i) {
+                  final Context c = ctx.getApplicationContext();
+                  if (!ALARME.equals(i.getAction())) {
+                      // Téléphone redémarré, heure changée ou appli mise à jour : Android a effacé l'alarme.
+                      planifier(c, true);
+                      return;
+                  }
+                  final PendingResult fin = goAsync();
+                  new Thread(() -> {
+                      try {
+                          Maj.lire(c);
+                          traiter(c, LocalDateTime.now(), new Random());
+                      } catch (Exception e) {
+                          // un rappel manqué n'est pas grave
+                      } finally {
+                          planifier(c, true);
+                          fin.finish();
+                      }
+                  }).start();
+              }
+
+              static void planifier(Context c, boolean refaire) {
+                  AlarmManager am = c.getSystemService(AlarmManager.class);
+                  PendingIntent pi = PendingIntent.getBroadcast(c, 0, new Intent(c, Rappels.class).setAction(ALARME),
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                  SharedPreferences p = prefs(c);
+                  if (!p.getBoolean("actifs", false)) {
+                      am.cancel(pi);
+                      p.edit().remove("prochain").apply();
+                      return;
+                  }
+                  if (!refaire && p.getLong("prochain", 0) > System.currentTimeMillis()) return;
+                  long t = Regles.prochain(LocalDateTime.now(), date(p, "jourFait"), date(p, "soirFait"), new Random())
+                          .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+                  p.edit().putLong("prochain", t).apply();
+                  am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t, pi);
+              }
+
+              static void traiter(Context c, LocalDateTime m, Random r) throws Exception {
+                  SharedPreferences p = prefs(c);
+                  String jour = m.toLocalDate().toString();
+                  p.edit().putString(Regles.soir(m.toLocalTime()) ? "soirFait" : "jourFait", jour).apply();
+                  if (!actifs(c) || MainActivity.visible) return;
+                  if (Maj.fermee(c, m.toLocalDate())) return;
+                  if (Maj.signaler(c)) return;
+                  Regles.Etat e = etat(c, m.toLocalDate());
+                  Regles.Message x = Regles.choisir(e, m, r);
+                  if (x == null) return;
+                  SharedPreferences.Editor ed = p.edit().putString("dernierTexte", x.texte);
+                  if ("inviter".equals(x.action)) ed.putString("derniereInvitation", jour);
+                  ed.apply();
+                  notifier(c, ID_RAPPEL, CANAL, x.titre, x.texte, x.action);
+              }
+
+              static Regles.Etat etat(Context c, LocalDate d) throws Exception {
+                  SharedPreferences p = prefs(c);
+                  JSONObject j = new JSONObject(p.getString("etat", "{}"));
+                  Regles.Etat e = new Regles.Etat();
+                  boolean jour = d.toString().equals(j.optString("jour"));
+                  e.nom = appel(c, j.optString("nom"));
+                  e.niveau = j.optString("niveau");
+                  e.but = Math.max(1, j.optInt("but", 50));
+                  e.fait = jour ? j.optInt("fait") : 0;
+                  e.defi = jour && j.optBoolean("defi");
+                  e.serie = j.optInt("serie");
+                  e.dernierJourRevise = date(j.optString("dernier"));
+                  e.derniereOuverture = date(p, "ouverture");
+                  e.derniereInvitation = date(p, "derniereInvitation");
+                  e.dernierTexte = p.getString("dernierTexte", "");
+                  JSONObject s = j.optJSONObject("revoir");
+                  if (s != null) for (Iterator<String> k = s.keys(); k.hasNext(); ) {
+                      String x = k.next();
+                      if (x.compareTo(d.toString()) <= 0) e.aRevoir += s.optInt(x);
+                  }
+                  // L'appli présente 20 erreurs au plus par jour.
+                  e.aRevoir = Math.max(0, Math.min(20, e.aRevoir) - (jour ? j.optInt("revues") : 0));
+                  return e;
+              }
+
+              /** Le nom choisi pour les rappels. Rangé par profil : deux comptes sur un téléphone ne se mélangent pas. */
+              static String appel(Context c, String profil) {
+                  String n = prefs(c).getString("appel:" + profil, "");
+                  return n.isEmpty() ? Regles.unSeulNom(profil) : n;
+              }
+
+              static LocalDate date(SharedPreferences p, String k) {
+                  return date(p.getString(k, ""));
+              }
+
+              static LocalDate date(String s) {
+                  try {
+                      return LocalDate.parse(s);
+                  } catch (Exception e) {
+                      return null;
+                  }
+              }
+
+              static void notifier(Context c, int id, String canal, String titre, String texte, String action) {
+                  NotificationManager nm = c.getSystemService(NotificationManager.class);
+                  Notification.Builder b;
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      nm.createNotificationChannel(new NotificationChannel(CANAL, "Rappels de révision", NotificationManager.IMPORTANCE_DEFAULT));
+                      nm.createNotificationChannel(new NotificationChannel(CANAL_MAJ, "Nouvelles versions", NotificationManager.IMPORTANCE_DEFAULT));
+                      b = new Notification.Builder(c, canal);
+                  } else {
+                      b = new Notification.Builder(c);
+                  }
+                  Intent i = new Intent(c, MainActivity.class).putExtra("aller", action)
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                  PendingIntent pi = PendingIntent.getActivity(c, id, i, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                  nm.notify(id, b.setSmallIcon(R.drawable.ic_rappel).setColor(0xff0f766e)
+                          .setContentTitle(titre).setContentText(texte)
+                          .setStyle(new Notification.BigTextStyle().bigText(texte))
+                          .setContentIntent(pi).setAutoCancel(true).build());
+              }
+
+              static String heureProchain(Context c) {
+                  long t = prefs(c).getLong("prochain", 0);
+                  return t == 0 ? "" : LocalDateTime.ofInstant(Instant.ofEpochMilli(t), ZoneId.systemDefault()).toString();
+              }
+          }
+          EOF
+
+          cat > apk/app/src/main/java/ci/monde/app/Maj.java <<'EOF'
+          package ci.monde.app;
+
+          import android.app.PendingIntent;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageInstaller;
+          import android.os.Build;
+          import android.widget.Toast;
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.security.MessageDigest;
+          import java.time.LocalDate;
+          import org.json.JSONObject;
+
+          /** Nouvelle version de l'APK : lecture de version.json sur le site, téléchargement et installation. */
+          public class Maj extends BroadcastReceiver {
+              static final String SITE = "https://le450.github.io/mon-de/";
+              static final String FERMETURE = "2027-02-01";
+
+              interface Suivi {
+                  void avance(int pourcent);
+              }
+
+              static SharedPreferences prefs(Context c) {
+                  return c.getSharedPreferences("maj", Context.MODE_PRIVATE);
+              }
+
+              static long installee(Context c) {
+                  try {
+                      return c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionCode;
+                  } catch (Exception e) {
+                      return Long.MAX_VALUE;
+                  }
+              }
+
+              static String nomInstalle(Context c) {
+                  try {
+                      return c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionName;
+                  } catch (Exception e) {
+                      return "";
+                  }
+              }
+
+              static JSONObject connue(Context c) {
+                  try {
+                      return new JSONObject(prefs(c).getString("json", "{}"));
+                  } catch (Exception e) {
+                      return new JSONObject();
+                  }
+              }
+
+              static boolean disponible(Context c) {
+                  return connue(c).optLong("code") > installee(c);
+              }
+
+              /** Lit version.json. Faux si le site est injoignable : on garde alors la dernière réponse connue. */
+              static boolean lire(Context c) {
+                  try {
+                      JSONObject j = new JSONObject(new String(charger(SITE + "version.json?t=" + System.currentTimeMillis(), 20000, null, 0), "UTF-8"));
+                      prefs(c).edit().putString("json", j.toString()).apply();
+                      return true;
+                  } catch (Exception e) {
+                      return false;
+                  }
+              }
+
+              /** Pas de rappel pendant la fermeture. « fermeture » et « ouverture » se règlent dans version.json. */
+              static boolean fermee(Context c, LocalDate d) {
+                  JSONObject j = connue(c);
+                  LocalDate de = Rappels.date(j.has("fermeture") ? j.optString("fermeture") : FERMETURE), a = Rappels.date(j.optString("ouverture"));
+                  return de != null && !d.isBefore(de) && (a == null || d.isBefore(a));
+              }
+
+              /** Une notification par nouvelle version, pas plus. */
+              static boolean signaler(Context c) {
+                  long code = connue(c).optLong("code");
+                  if (!disponible(c) || prefs(c).getLong("signalee", 0) >= code) return false;
+                  prefs(c).edit().putLong("signalee", code).apply();
+                  Rappels.notifier(c, Rappels.ID_MAJ, Rappels.CANAL_MAJ, "Nouvelle version de MON D.E",
+                          "La version " + connue(c).optString("nom") + " est disponible. Touche pour l'installer.", "maj");
+                  return true;
+              }
+
+              static File fichier(Context c) {
+                  return new File(c.getCacheDir(), "maj.apk");
+              }
+
+              static void telecharger(Context c, Suivi s) throws Exception {
+                  JSONObject j = connue(c);
+                  byte[] b = charger(SITE + "MON-DE.apk?v=" + j.optLong("code"), 60 << 20, s, j.optInt("taille"));
+                  StringBuilder h = new StringBuilder();
+                  for (byte x : MessageDigest.getInstance("SHA-256").digest(b)) h.append(String.format("%02x", x));
+                  if (!h.toString().equalsIgnoreCase(j.optString("sha256"))) throw new IOException("fichier incomplet");
+                  try (FileOutputStream o = new FileOutputStream(fichier(c))) {
+                      o.write(b);
+                  }
+              }
+
+              static byte[] charger(String u, int max, Suivi s, int taille) throws Exception {
+                  HttpURLConnection h = (HttpURLConnection) new URL(u).openConnection();
+                  h.setConnectTimeout(6000);
+                  h.setReadTimeout(8000);
+                  h.setUseCaches(false);
+                  try {
+                      if (h.getResponseCode() != 200) throw new IOException("réponse " + h.getResponseCode());
+                      InputStream i = h.getInputStream();
+                      ByteArrayOutputStream o = new ByteArrayOutputStream();
+                      byte[] t = new byte[16384];
+                      for (int n; (n = i.read(t)) > 0; ) {
+                          o.write(t, 0, n);
+                          if (o.size() > max) throw new IOException("fichier trop gros");
+                          if (s != null && taille > 0) s.avance(Math.min(100, (int) (100L * o.size() / taille)));
+                      }
+                      return o.toByteArray();
+                  } finally {
+                      h.disconnect();
+                  }
+              }
+
+              /** Android vérifie la signature puis demande la confirmation à la personne. */
+              static void installer(Context c) throws Exception {
+                  PackageInstaller pi = c.getPackageManager().getPackageInstaller();
+                  PackageInstaller.SessionParams p = new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+                  p.setAppPackageName(c.getPackageName());
+                  int id = pi.createSession(p);
+                  try (PackageInstaller.Session s = pi.openSession(id)) {
+                      try (InputStream i = new FileInputStream(fichier(c)); OutputStream o = s.openWrite("base", 0, fichier(c).length())) {
+                          byte[] t = new byte[16384];
+                          for (int n; (n = i.read(t)) > 0; ) o.write(t, 0, n);
+                          s.fsync(o);
+                      }
+                      int f = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
+                      s.commit(PendingIntent.getBroadcast(c, id, new Intent(c, Maj.class), f).getIntentSender());
+                  }
+              }
+
+              @Override
+              public void onReceive(Context c, Intent i) {
+                  int e = i.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
+                  if (e == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                      Intent ok = i.getParcelableExtra(Intent.EXTRA_INTENT);
+                      if (ok != null) c.startActivity(ok.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                  } else if (e != PackageInstaller.STATUS_SUCCESS && e != PackageInstaller.STATUS_FAILURE_ABORTED) {
+                      Toast.makeText(c, "Installation impossible. Télécharge la nouvelle version sur le site.", Toast.LENGTH_LONG).show();
+                  }
+              }
+          }
+          EOF
+
+          cat > apk/app/src/main/res/drawable/ic_rappel.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#ffffff" android:pathData="M12,3L1,9l11,6 9,-4.9V17h2V9L12,3zM5,13.2v4L12,21l7,-3.800v-4L12,17l-7,-3.800z" />
+          </vector>
+          EOF
+
       - name: Construire l'APK
         working-directory: apk
         env:
@@ -450,9 +1371,16 @@ jobs:
       - name: Publier l'APK
         env:
           GH_TOKEN: ${{ github.token }}
+          NOUVEAUTES: ${{ inputs.nouveautes }}
         run: |
           cp apk/app/build/outputs/apk/release/app-release.apk MON-DE.apk
           cp apk/app/build/outputs/bundle/release/app-release.aab MON-DE.aab
-          gh release create "apk-${{ github.run_number }}" MON-DE.apk MON-DE.aab \
+          # Carte d'identité de la version, lue par l'application et par le site.
+          jq -n --argjson code ${{ github.run_number }} --arg nom "1.${{ github.run_number }}" \
+            --arg nouveautes "$NOUVEAUTES" --argjson taille "$(stat -c %s MON-DE.apk)" \
+            --arg sha256 "$(sha256sum MON-DE.apk | cut -d' ' -f1)" \
+            '{code:$code,nom:$nom,nouveautes:$nouveautes,taille:$taille,sha256:$sha256,fermeture:"2027-02-01",ouverture:""}' > version.json
+          cat version.json
+          gh release create "apk-${{ github.run_number }}" MON-DE.apk version.json MON-DE.aab \
             --title "MON D.E – APK n°${{ github.run_number }}" \
-            --notes "Ouvre cette page sur ton téléphone Android et touche MON-DE.apk pour l'installer. Le fichier MON-DE.aab sert pour le Play Store."
+            --notes "Ouvre cette page sur ton téléphone Android et touche MON-DE.apk pour l'installer. Après ton essai, dépose MON-DE.apk et version.json ensemble dans le dépôt mon-de : les téléphones proposeront la mise à jour."
